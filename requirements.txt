@@ -1,0 +1,7 @@
+streamlit>=1.41,<2
+ortools>=9.12,<10
+plotly>=5.24,<7
+pandas>=2.2,<3
+openai>=1.68,<3
+pytest>=8.3,<9
+
