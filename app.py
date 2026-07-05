@@ -12,6 +12,7 @@ from clinicflow.ai import explain_change, manual_absence, parse_absence
 from clinicflow.config import minutes_to_time
 from clinicflow.db import Database
 from clinicflow.scheduler import repair_schedule, validate_schedule
+from clinicflow.notifications import emergency_schedule_change, manager_approval_pending
 
 
 st.set_page_config(page_title="ClinicFlow AI", page_icon="🧪", layout="wide")
@@ -158,18 +159,31 @@ def render_proposal(proposal: dict) -> None:
         )
 
     with st.expander("Simulated WhatsApp messages", expanded=True):
+        work_date = proposal["absence"]["work_date"]
         for change in proposal["assignments"]:
-            st.markdown(
-                f"**To patient {change['patient_phone']}**  \n"
-                f"ClinicFlow: Your {change['service_name']} is confirmed for "
-                f"{minutes_to_time(change['new_start_minute'])}. "
-                "Reply HELP to contact the clinic."
+            patient_preview = emergency_schedule_change(
+                patient_name=change["patient_name"],
+                phone=change["patient_phone"],
+                service_name=change["service_name"],
+                date_str=work_date,
+                old_time=minutes_to_time(change["original_start_minute"]),
+                new_time=minutes_to_time(change["new_start_minute"]),
+                technician_name=change["new_technician_name"],
+                language="English",
             )
-            st.markdown(
-                f"**To {change['new_technician_name']} ({change['new_technician_phone']})**  \n"
-                f"ClinicFlow: A {change['service_name']} has been assigned at "
-                f"{minutes_to_time(change['new_start_minute'])}, pending manager approval."
+            manager_preview = manager_approval_pending(
+                manager_name=change["new_technician_name"],
+                manager_phone=change["new_technician_phone"],
+                change_details=(
+                    f"A {change['service_name']} has been assigned at "
+                    f"{minutes_to_time(change['new_start_minute'])} due to emergency rescheduling."
+                ),
+                language="English",
             )
+            st.markdown(f"**To Patient ({patient_preview.recipient_phone})**")
+            st.markdown(f"> {patient_preview.message_text}")
+            st.markdown(f"**To Technician ({manager_preview.recipient_phone})**")
+            st.markdown(f"> {manager_preview.message_text}")
 
     approve, reject = st.columns(2)
     if approve.button(

@@ -94,17 +94,31 @@ def parse_absence(
 
         staff_reference = [{"id": item["id"], "name": item["name"]} for item in staff]
         reference_date = (today or date.today()).isoformat()
-        response = OpenAI().responses.create(
+        client = OpenAI()
+        response = client.chat.completions.create(
             model=DEFAULT_OPENAI_MODEL,
-            input=(
-                "Extract a clinic staff absence from the message. Return JSON only with keys "
-                "staff_id (integer), staff_name, work_date (YYYY-MM-DD), start_minute and "
-                "end_minute (minutes after midnight), and reason. "
-                f"Today is {reference_date}. Valid staff: {json.dumps(staff_reference)}. "
-                f"Message: {text}"
-            ),
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are a clinic scheduling assistant. Extract staff absences into structured JSON only.",
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Extract a clinic staff absence from the message. Return JSON only with keys: "
+                        "staff_id (integer), staff_name (string), work_date (YYYY-MM-DD string), "
+                        "start_minute (integer, minutes after midnight), end_minute (integer, minutes after midnight), and reason (string). "
+                        f"Today is {reference_date}. Valid staff: {json.dumps(staff_reference)}. "
+                        f"Message: {text}"
+                    ),
+                },
+            ],
+            temperature=0.0,
         )
-        parsed = json.loads(response.output_text)
+        content = response.choices[0].message.content.strip()
+        if content.startswith("```"):
+            content = re.sub(r"^```(?:json)?\n|```$", "", content, flags=re.MULTILINE).strip()
+        parsed = json.loads(content)
         parsed["source"] = "OpenAI"
         parsed["valid"] = validate_absence(parsed, staff)
         return parsed if parsed["valid"] else fallback
