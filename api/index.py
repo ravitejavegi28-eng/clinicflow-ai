@@ -1,4 +1,5 @@
 import json
+import traceback
 
 
 def handler(request):
@@ -15,5 +16,23 @@ def handler(request):
 
 
 # Export aliases expected by some runtimes/importers
+app = handler
+application = handler
+
+
+def _wrapper(request):
+    try:
+        return handler(request)
+    except Exception:
+        tb = traceback.format_exc()
+        body = {"error": "function crashed", "trace": tb}
+        return {
+            "statusCode": 500,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps(body),
+        }
+
+# Export wrapper as well (some platforms may call the wrapper)
+handler = _wrapper
 app = handler
 application = handler
