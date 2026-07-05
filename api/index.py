@@ -12,3 +12,8 @@ def handler(request):
         "headers": {"Content-Type": "application/json"},
         "body": json.dumps(body),
     }
+
+
+# Export aliases expected by some runtimes/importers
+app = handler
+application = handler
