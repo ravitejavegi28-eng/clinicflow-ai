@@ -64,6 +64,15 @@ CREATE TABLE IF NOT EXISTS appointments (
     status TEXT NOT NULL DEFAULT 'scheduled',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS waitlist (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    patient_id INTEGER NOT NULL REFERENCES patients(id),
+    service_id INTEGER NOT NULL REFERENCES services(id),
+    preferred_date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -94,6 +103,7 @@ class Database:
             connection.executescript(
                 """
                 DROP TABLE IF EXISTS appointments;
+                DROP TABLE IF EXISTS waitlist;
                 DROP TABLE IF EXISTS staff_availability;
                 DROP TABLE IF EXISTS resources;
                 DROP TABLE IF EXISTS staff;
@@ -328,4 +338,140 @@ class Database:
                         assignment["appointment_id"],
                     ),
                 )
+
+    def get_patient_appointments(self, search: str) -> list[dict[str, Any]]:
+        """Find appointments by patient phone or appointment ID."""
+        cleaned = search.strip()
+        if not cleaned:
+            return []
+        
+        if cleaned.isdigit():
+            query = """
+                SELECT a.*, p.name AS patient_name, p.phone AS patient_phone,
+                       s.name AS service_name, s.duration_minutes, s.required_skill,
+                       st.name AS technician_name, st.phone AS technician_phone,
+                       r.name AS resource_name
+                FROM appointments a
+                JOIN patients p ON p.id = a.patient_id
+                JOIN services s ON s.id = a.service_id
+                JOIN staff st ON st.id = a.technician_id
+                JOIN resources r ON r.id = a.resource_id
+                WHERE a.id = ? OR p.phone = ? OR p.phone = ?
+                ORDER BY a.work_date DESC, a.start_minute DESC
+            """
+            return self.rows(query, (int(cleaned), cleaned, f"+91{cleaned}"))
+        else:
+            like_param = f"%{cleaned}%" if len(cleaned) >= 4 else cleaned
+            query = """
+                SELECT a.*, p.name AS patient_name, p.phone AS patient_phone,
+                       s.name AS service_name, s.duration_minutes, s.required_skill,
+                       st.name AS technician_name, st.phone AS technician_phone,
+                       r.name AS resource_name
+                FROM appointments a
+                JOIN patients p ON p.id = a.patient_id
+                JOIN services s ON s.id = a.service_id
+                JOIN staff st ON st.id = a.technician_id
+                JOIN resources r ON r.id = a.resource_id
+                WHERE p.phone = ? OR p.phone LIKE ?
+                ORDER BY a.work_date DESC, a.start_minute DESC
+            """
+            return self.rows(query, (cleaned, like_param))
+
+    def cancel_appointment(self, appointment_id: int) -> None:
+        """Mark an appointment as cancelled."""
+        with self.connect() as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM appointments WHERE id = ?", (appointment_id,)
+            ).fetchone()
+            if not exists:
+                raise ValueError(f"Appointment #{appointment_id} not found.")
+            connection.execute(
+                "UPDATE appointments SET status = 'cancelled' WHERE id = ?",
+                (appointment_id,),
+            )
+
+    def reschedule_appointment(self, appointment_id: int, new_date: str, new_slot: int) -> None:
+        """Update appointment date and start time with appropriate resource allocation."""
+        rows = self.rows("SELECT * FROM appointments WHERE id = ?", (appointment_id,))
+        if not rows:
+            raise ValueError(f"Appointment #{appointment_id} not found.")
+        app = rows[0]
+        
+        if app["status"] == "cancelled":
+            raise ValueError("Cannot reschedule a cancelled appointment.")
+            
+        service_id = app["service_id"]
+        
+        if app["work_date"] == new_date and app["start_minute"] == new_slot:
+            return
+            
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE appointments SET status = 'cancelled' WHERE id = ?",
+                (appointment_id,),
+            )
+            try:
+                service = next(item for item in self.list_services() if item["id"] == service_id)
+                slots = self.available_slots(new_date, service_id)
+                if new_slot not in slots:
+                    raise ValueError("That slot is no longer available. Please choose another slot.")
+                
+                assignments = self._eligible_assignments(new_date, new_slot, service)
+                if not assignments:
+                    raise ValueError("No technician or collection chair is available for this slot.")
+                
+                technician_id, resource_id = assignments[0]
+                connection.execute(
+                    """UPDATE appointments
+                       SET work_date = ?, start_minute = ?, technician_id = ?, resource_id = ?, status = 'scheduled'
+                       WHERE id = ?""",
+                    (new_date, new_slot, technician_id, resource_id, appointment_id),
+                )
+            except Exception as e:
+                connection.execute(
+                    "UPDATE appointments SET status = ? WHERE id = ?",
+                    (app["status"], appointment_id),
+                )
+                raise e
+
+    def join_waitlist(self, patient_id: int, service_id: int, preferred_date: str) -> int:
+        """Insert a waitlist entry for a patient."""
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """INSERT INTO waitlist (patient_id, service_id, preferred_date)
+                   VALUES (?, ?, ?)""",
+                (patient_id, service_id, preferred_date),
+            )
+            return int(cursor.lastrowid)
+
+    def find_waitlist_replacement(self, work_date: str, start_minute: int, service_id: int) -> dict[str, Any] | None:
+        """Find a waitlist entry that matches the date and service for replacement."""
+        query = """
+            SELECT w.*, p.name AS patient_name, p.phone AS patient_phone, s.name AS service_name
+            FROM waitlist w
+            JOIN patients p ON p.id = w.patient_id
+            JOIN services s ON s.id = w.service_id
+            WHERE w.preferred_date = ? AND w.service_id = ? AND w.status = 'pending'
+            ORDER BY w.created_at ASC
+            LIMIT 1
+        """
+        rows = self.rows(query, (work_date, service_id))
+        return rows[0] if rows else None
+
+    def accept_waitlist_offer(self, waitlist_id: int, appointment_id: int) -> None:
+        """Convert a waitlist entry into an appointment by replacing or updating."""
+        with self.connect() as connection:
+            connection.execute(
+                "UPDATE waitlist SET status = 'accepted' WHERE id = ?",
+                (waitlist_id,),
+            )
+            waitlist_rows = self.rows("SELECT * FROM waitlist WHERE id = ?", (waitlist_id,))
+            if not waitlist_rows:
+                return
+            w = waitlist_rows[0]
+            
+            connection.execute(
+                "UPDATE appointments SET patient_id = ?, status = 'scheduled' WHERE id = ?",
+                (w["patient_id"], appointment_id),
+            )
 
